@@ -13,6 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 import align  # noqa: E402
 import decode_kl as kl  # noqa: E402
+import format_md  # noqa: E402
 
 R7 = "R_7jBtXKIS84alAWj"
 PILOT = "R_5lE0CYuVeX7odJo"
@@ -72,12 +73,24 @@ class Base(unittest.TestCase):
     def run_align(self, csv_path, **kw):
         return align.run(csv_path, self.tr, self.out, **kw)
 
-    def slices(self):
-        with open(os.path.join(self.out, "slices.jsonl"), encoding="utf-8") as fh:
+    def adir(self, rid=R7):
+        """<out>/<rid>/aligned"""
+        return os.path.join(self.out, rid, "aligned")
+
+    def merged_files(self, rid=R7):
+        d = self.adir(rid)
+        return [f for f in os.listdir(d) if f.startswith("merged_")] if os.path.isdir(d) else []
+
+    def slices(self, rid=R7):
+        with open(os.path.join(self.adir(rid), "slices.jsonl"), encoding="utf-8") as fh:
             return [json.loads(l) for l in fh]
 
-    def report(self):
-        with open(os.path.join(self.out, "report.md"), encoding="utf-8") as fh:
+    def report(self, rid=R7):
+        with open(os.path.join(self.adir(rid), "report.md"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def run_report(self):
+        with open(os.path.join(self.out, "run_report.md"), encoding="utf-8") as fh:
             return fh.read()
 
 
@@ -106,8 +119,8 @@ class TestRandomizedOrder(Base):
         where = {u["text"]: u["where"] for u in p["outside"]}
         self.assertEqual(where, {"before": "before first prompt", "between": "between pos 1 (p3) and pos 2 (p5)",
                                  "after": "after last prompt"})
-        self.assertTrue(os.path.exists(os.path.join(self.out, "merged_%s_pos1_p3.md" % R7)))
-        self.assertTrue(os.path.exists(os.path.join(self.out, "merged_%s_pos3_p2.md" % R7)))
+        self.assertTrue(os.path.exists(os.path.join(self.adir(), "merged_%s_pos1_p3.md" % R7)))
+        self.assertTrue(os.path.exists(os.path.join(self.adir(), "merged_%s_pos3_p2.md" % R7)))
         self.assertIn("p2 (pos 3)", self.report())                           # prompt with no speech
 
     def test_real_transcript(self):
@@ -118,16 +131,15 @@ class TestRandomizedOrder(Base):
         self.assertEqual(begin["prompt_id"], "p3")
         self.assertTrue(1000 <= begin["rel_start_ms"] <= 3000)
         self.assertEqual(by_text[next(t for t in by_text if t.startswith("Convince your"))]["prompt_id"], "p5")
-        with open(os.path.join(self.out, "outside_%s.md" % R7), encoding="utf-8") as fh:
+        with open(os.path.join(self.adir(), "outside_%s.md" % R7), encoding="utf-8") as fh:
             self.assertRegex(fh.read(), r"after last prompt \| \"blah blah")
 
     def test_no_labels_in_outputs(self):
         shutil.copy(REAL_VTT, self.tr)
         self.run_align(R7_CSV)
-        for f in os.listdir(self.out):
-            if f.startswith("merged_"):
-                with open(os.path.join(self.out, f), encoding="utf-8") as fh:
-                    self.assertNotRegex(fh.read().lower(), r"\b(content|craft)\b")
+        for f in self.merged_files():
+            with open(os.path.join(self.adir(), f), encoding="utf-8") as fh:
+                self.assertNotRegex(fh.read().lower(), r"\b(content|craft)\b")
 
 
 class TestMatching(Base):
@@ -138,23 +150,23 @@ class TestMatching(Base):
         self.assertEqual(len(iss["unmatched"]), 1)
         self.assertEqual(iss["unmatched"][0]["hints"], [R7])                 # hint only
         self.assertEqual(iss["no_transcript"], [R7])
-        self.assertFalse([f for f in os.listdir(self.out) if f.startswith("merged_")])
-        self.assertIn("fits %s" % R7, self.report())
+        self.assertFalse(self.merged_files())
+        self.assertIn("fits %s" % R7, self.run_report())
 
     def test_span_mismatch(self):
         make_vtt(self.tr, PILOT + "_GMT20261118-122651_Recording.transcript.vtt", SYNTH)
         res = self.run_align(PILOT_CSV)
         self.assertEqual([t["rid"] for t in res["issues"]["span_fail"]], [PILOT])
         self.assertNotIn("transcript", res["participants"][PILOT])
-        self.assertFalse([f for f in os.listdir(self.out) if f.startswith("merged_")])
-        self.assertIn("cross-check **FAIL**", self.report())
+        self.assertFalse(self.merged_files(PILOT))
+        self.assertIn("cross-check **FAIL**", self.report(PILOT))
 
     def test_duplicate_prefix(self):
         make_vtt(self.tr, R7_REC, SYNTH)
         make_vtt(self.tr, R7 + "_GMT20261118-122652_Recording.transcript.vtt", SYNTH)
         res = self.run_align(R7_CSV)
         self.assertEqual(len(res["issues"]["duplicates"][R7]), 2)
-        self.assertFalse([f for f in os.listdir(self.out) if f.startswith("merged_")])
+        self.assertFalse(self.merged_files())
 
     def test_unparseable_name(self):
         make_vtt(self.tr, "zoom_recording.vtt", SYNTH)
@@ -242,9 +254,62 @@ class TestResearcher(Base):
         self.assertIn("no label here", texts)
         p = res["participants"][R7]
         self.assertEqual((p["n_researcher"], p["n_unlabeled"]), (1, 1))
-        for f in os.listdir(self.out):
-            with open(os.path.join(self.out, f), encoding="utf-8") as fh:
+        for f in os.listdir(self.adir()):
+            with open(os.path.join(self.adir(), f), encoding="utf-8") as fh:
                 self.assertNotIn("keep going", fh.read())
+
+
+def combine_exports(paths, dst):
+    """Merge one-response exports into one multi-response export (like a full Qualtrics download)."""
+    heads, bodies = [], []
+    for p in paths:
+        with open(p, newline="", encoding="utf-8-sig") as fh:
+            rows = list(csv.reader(fh))
+        heads.append(rows[:3])
+        bodies.append([dict(zip(rows[0], r)) for r in rows[3:]])
+    cols = list(dict.fromkeys(c for h in heads for c in h[0]))
+    meta = [[next((dict(zip(h[0], h[k]))[c] for h in heads if c in h[0]), "") for c in cols]
+            for k in (1, 2)]   # question-text and ImportId rows, from whichever export has the column
+    with open(dst, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(cols)
+        w.writerows(meta)
+        for b in bodies:
+            for r in b:
+                w.writerow([r.get(c, "") for c in cols])
+
+
+class TestMultipleResponses(Base):
+    def test_one_folder_per_response(self):
+        both = os.path.join(self.tmp, "both.csv")
+        combine_exports([R7_CSV, PILOT_CSV], both)
+        shutil.copy(REAL_VTT, self.tr)
+        res = self.run_align(both)
+        self.assertEqual(set(res["participants"]), {R7, PILOT})
+        self.assertTrue(self.merged_files(R7))
+        self.assertFalse(self.merged_files(PILOT))                           # pilot has no transcript
+        self.assertIn("Transcript: **none**", self.report(PILOT))
+        self.assertIn(PILOT, self.run_report())
+        self.assertEqual({s["response_id"] for s in self.slices(R7)}, {R7})
+        written = format_md.run(self.out)
+        self.assertEqual(written, [os.path.join(self.out, R7, "formatted", R7 + ".md")])
+
+    def test_rid_filter(self):
+        both = os.path.join(self.tmp, "both.csv")
+        combine_exports([R7_CSV, PILOT_CSV], both)
+        shutil.copy(REAL_VTT, self.tr)
+        res = self.run_align(both, rids=[PILOT])
+        self.assertEqual(set(res["participants"]), {PILOT})
+        self.assertFalse(res["issues"]["unmatched"])                         # R7's transcript isn't flagged
+        self.assertFalse(os.path.exists(os.path.join(self.out, R7)))
+
+    def test_stale_merged_files_removed(self):
+        shutil.copy(REAL_VTT, self.tr)
+        self.run_align(R7_CSV)
+        stale = os.path.join(self.adir(), "merged_%s_pos9_old.md" % R7)
+        open(stale, "w").close()
+        self.run_align(R7_CSV)
+        self.assertFalse(os.path.exists(stale))
 
 
 class TestDecoderCli(unittest.TestCase):
@@ -255,7 +320,7 @@ class TestDecoderCli(unittest.TestCase):
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("2 OK, 3 problem(s)", r.stdout)
-            self.assertTrue(os.path.exists(os.path.join(tmp, "timeline_%s_p1.md" % PILOT)))
+            self.assertTrue(os.path.exists(os.path.join(tmp, PILOT, "decoded", "timeline_%s_p1.md" % PILOT)))
         finally:
             shutil.rmtree(tmp)
 

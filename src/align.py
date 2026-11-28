@@ -4,10 +4,11 @@ Align Zoom think-aloud transcripts (WebVTT) with the keystroke logs decoded by d
 
 Input : the Qualtrics CSV export (same one decode_kl.py reads) and a folder of Zoom transcripts
         named <ResponseId>_GMT<YYYYMMDD>-<HHMMSS>_....vtt (recording start in UTC).
-Output: <out>/merged_<rid>_pos<k>_<prompt>.md   interface + think-aloud timeline per prompt
-        <out>/outside_<rid>.md                  speech before / between / after prompts
-        <out>/slices.jsonl                      one record per in-prompt utterance (for LLM prompting)
-        <out>/report.md                         validation report (summary also on stdout)
+Output: <out>/<rid>/aligned/merged_<rid>_pos<k>_<prompt>.md   interface + think-aloud timeline per prompt
+        <out>/<rid>/aligned/outside_<rid>.md                  speech before / between / after prompts
+        <out>/<rid>/aligned/slices.jsonl                      one record per in-prompt utterance (for LLM prompting)
+        <out>/<rid>/aligned/report.md                         validation report for that response
+        <out>/run_report.md                                   run-level report (summary also on stdout)
 
 Usage:
   python3 src/align.py data/kl/<export>.csv --transcripts data/transcripts --researcher "Name"
@@ -16,6 +17,7 @@ Standard library only (Python 3.9+, for zoneinfo).
 """
 import argparse
 import csv
+import glob
 import json
 import os
 import re
@@ -307,48 +309,66 @@ def slice_records(rid, w, n, t, units, rows, offset_ms, before_ms, after_ms):
                           if rel - before_ms <= r[0] <= rel + after_ms]}
 
 
-def write_report(path, res):
-    L = ["# Alignment report", "",
+def _report_header(title, res):
+    return ["# %s" % title, "",
          "Offset %.1f s · clock tolerance %.1f s · slice window −%.1f s / +%.1f s" % (
              res["offset_ms"] / 1000, res["tol_ms"] / 1000, res["before_ms"] / 1000, res["after_ms"] / 1000),
          "", "Notes: speech times are ±1 s (the recording start in the filename has 1-second resolution). "
          "The clock check compares browser epochs with Qualtrics server dates, which are whole seconds and assume "
          "the prompts are the first and last survey pages, so it only catches gross clock skew.", ""]
-    for rid, p in res["participants"].items():
-        L += ["## %s" % rid, ""]
-        t = p.get("transcript")
-        if t:
-            L.append("- Transcript: `%s` · time cross-check PASS (Begins inside recording %s – %s)"
-                     % (t["file"], utc(t["span"][0]), utc(t["span"][1])))
-        elif p.get("span_fail"):
-            L.append("- Transcript: `%s` · time cross-check **FAIL**: Begins not inside the recording span. "
-                     "Likely typo or wrong file; skipped." % p["span_fail"])
+
+
+def write_participant_report(path, rid, p, res):
+    L = _report_header("Alignment report · %s" % rid, res)
+    t = p.get("transcript")
+    if t:
+        L.append("- Transcript: `%s` · time cross-check PASS (Begins inside recording %s – %s)"
+                 % (t["file"], utc(t["span"][0]), utc(t["span"][1])))
+    elif p.get("span_fail"):
+        L.append("- Transcript: `%s` · time cross-check **FAIL**: Begins not inside the recording span. "
+                 "Likely typo or wrong file; skipped." % p["span_fail"])
+    else:
+        L.append("- Transcript: **none**")
+    c = p["clock"]
+    L.append("- Clock check: **%s**: %s · RecordedDate %s" % (c["status"], c["msg"], c["recorded"]))
+    if p["order_warn"]:
+        L.append("- Order warning: %s" % p["order_warn"])
+    L += ["", "| Pos | Prompt | Skipped | Window (UTC) | Speech units |", "|---|---|---|---|---|"]
+    for w in p["windows"]:
+        L.append("| %d | %s | %s | %s – %s%s | %s |" % (
+            w["pos"], w["pid"], "yes" if w["skipped"] else "", utc(w["start"])[11:-1], utc(w["end"])[11:-1],
+            " (no submit)" if w["no_submit"] else "", w.get("n_units", "–")))
+    L.append("")
+    if t:
+        if not p["speechless"]:
+            L.append("- Prompts with no speech: none")
         else:
-            L.append("- Transcript: **none**")
-        c = p["clock"]
-        L.append("- Clock check: **%s**: %s · RecordedDate %s" % (c["status"], c["msg"], c["recorded"]))
-        if p["order_warn"]:
-            L.append("- Order warning: %s" % p["order_warn"])
-        L += ["", "| Pos | Prompt | Skipped | Window (UTC) | Speech units |", "|---|---|---|---|---|"]
-        for w in p["windows"]:
-            L.append("| %d | %s | %s | %s – %s%s | %s |" % (
-                w["pos"], w["pid"], "yes" if w["skipped"] else "", utc(w["start"])[11:-1], utc(w["end"])[11:-1],
-                " (no submit)" if w["no_submit"] else "", w.get("n_units", "–")))
-        L.append("")
-        if t:
-            if not p["speechless"]:
-                L.append("- Prompts with no speech: none")
-            else:
-                L.append("- Prompts with no speech: %s" % ", ".join(p["speechless"]))
-            L.append("- Speech outside prompts: %d (%s)" % (len(p["outside"]), ", ".join(
-                "%s: %d" % (k, v) for k, v in p["outside_counts"].items()) or "none"))
-            L.append("- Units crossing a boundary (assigned by start): %s" % (", ".join(
-                "cue %d @ %s" % (u["idx"], kl.fmt_t(u["abs_start"] - t["rec0"])) for u in p["crossing"]) or "none"))
-            L.append("- Researcher cues dropped: %d · cues with no speaker label (kept): %d"
-                     % (p["n_researcher"], p["n_unlabeled"]))
-        L.append("- Decoder FAIL/MISS lines: %s" % ("none" if not p["decoder"] else ""))
-        L += ["  - `%s`" % x for x in p["decoder"]]
-        L.append("")
+            L.append("- Prompts with no speech: %s" % ", ".join(p["speechless"]))
+        L.append("- Speech outside prompts: %d (%s)" % (len(p["outside"]), ", ".join(
+            "%s: %d" % (k, v) for k, v in p["outside_counts"].items()) or "none"))
+        L.append("- Units crossing a boundary (assigned by start): %s" % (", ".join(
+            "cue %d @ %s" % (u["idx"], kl.fmt_t(u["abs_start"] - t["rec0"])) for u in p["crossing"]) or "none"))
+        L.append("- Researcher cues dropped: %d · cues with no speaker label (kept): %d"
+                 % (p["n_researcher"], p["n_unlabeled"]))
+    L.append("- Decoder FAIL/MISS lines: %s" % ("none" if not p["decoder"] else ""))
+    L += ["  - `%s`" % x for x in p["decoder"]]
+    L.append("")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(L) + "\n")
+
+
+def participant_line(rid, p):
+    t = p.get("transcript")
+    return "%-20s transcript=%s  clock=%s  order=%s  outside=%s" % (
+        rid, t["file"] if t else ("SPAN FAIL" if p.get("span_fail") else "none"), p["clock"]["status"],
+        ",".join(w["pid"] for w in p["windows"]), len(p["outside"]) if t else "-")
+
+
+def write_run_report(path, res):
+    L = _report_header("Alignment run report", res)
+    L += ["## Responses", "", "Details for each response are in `<ResponseId>/aligned/report.md`.", "", "```"]
+    L += [participant_line(rid, p) for rid, p in res["participants"].items()]
+    L += ["```", ""]
     iss = res["issues"]
     L += ["## Run-level", ""]
     L.append("- ResponseIds with no transcript: %s" % (", ".join(iss["no_transcript"]) or "none"))
@@ -367,7 +387,7 @@ def write_report(path, res):
 
 # DRIVER -----------------------------------------------------------------------------
 def run(csv_path, transcripts, out, prefix="kl", text_cols=None, researchers=(), offset_s=0.0,
-        clock_tol_s=5.0, before_s=10.0, after_s=10.0, pause_ms=2000, id_col="ResponseId"):
+        clock_tol_s=5.0, before_s=10.0, after_s=10.0, pause_ms=2000, id_col="ResponseId", rids=()):
     offset_ms, tol_ms = int(round(offset_s * 1000)), int(round(clock_tol_s * 1000))
     before_ms, after_ms = int(round(before_s * 1000)), int(round(after_s * 1000))
     researchers = set(researchers)
@@ -378,13 +398,22 @@ def run(csv_path, transcripts, out, prefix="kl", text_cols=None, researchers=(),
         p["clock"] = clock_check(p, tzs, tol_ms)
     paths = [os.path.join(transcripts, f) for f in os.listdir(transcripts) if f.lower().endswith(".vtt")]
     matches, issues = match_transcripts(paths, participants, offset_ms)
+    if rids:   # filter after matching, so other people's transcripts aren't reported as unmatched
+        keep = set(rids)
+        participants = {rid: p for rid, p in participants.items() if rid in keep}
+        matches = {rid: t for rid, t in matches.items() if rid in keep}
+        issues["span_fail"] = [t for t in issues["span_fail"] if t["rid"] in keep]
+        issues["no_transcript"] = [rid for rid in issues["no_transcript"] if rid in keep]
     for t in issues["span_fail"]:
         participants[t["rid"]]["span_fail"] = t["file"]
 
     os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "slices.jsonl"), "w", encoding="utf-8") as sl:
-        for rid, t in matches.items():
-            p = participants[rid]
+    for rid, t in matches.items():
+        p = participants[rid]
+        rdir = kl.rid_dir(out, rid, "aligned")
+        for old in glob.glob(os.path.join(rdir, "merged_*.md")):   # stale files from an earlier run
+            os.remove(old)
+        with open(os.path.join(rdir, "slices.jsonl"), "w", encoding="utf-8") as sl:
             p["transcript"] = t
             units = segment(t["cues"])
             p["n_researcher"] = sum(u["speaker"] in researchers for u in units)
@@ -408,15 +437,17 @@ def run(csv_path, transcripts, out, prefix="kl", text_cols=None, researchers=(),
                 if not us:
                     p["speechless"].append("%s (pos %d)" % (w["pid"], w["pos"]))
                 rows = kl.render(d["header"], d["events"], pause_ms)
-                write_merged(os.path.join(out, "merged_%s_pos%d_%s.md" % (rid, w["pos"], w["pid"])),
+                write_merged(os.path.join(rdir, "merged_%s_pos%d_%s.md" % (rid, w["pos"], w["pid"])),
                              rid, w, n, t, us, rows, offset_ms, pause_ms)
                 for rec in slice_records(rid, w, n, t, us, rows, offset_ms, before_ms, after_ms):
                     sl.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            write_outside(os.path.join(out, "outside_%s.md" % rid), rid, t, outside)
+            write_outside(os.path.join(rdir, "outside_%s.md" % rid), rid, t, outside)
 
     res = {"participants": participants, "issues": issues, "offset_ms": offset_ms, "tol_ms": tol_ms,
            "before_ms": before_ms, "after_ms": after_ms}
-    write_report(os.path.join(out, "report.md"), res)
+    for rid, p in participants.items():
+        write_participant_report(os.path.join(kl.rid_dir(out, rid, "aligned"), "report.md"), rid, p, res)
+    write_run_report(os.path.join(out, "run_report.md"), res)
     return res
 
 
@@ -425,7 +456,8 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap.add_argument("csv")
     ap.add_argument("--transcripts", default=os.path.join(here, "..", "data", "transcripts"))
-    ap.add_argument("--out", default=os.path.join(here, "..", "data", "output", "aligned"))
+    ap.add_argument("--out", default=os.path.join(here, "..", "data", "output"),
+                    help="output root; each response gets <out>/<ResponseId>/aligned/")
     ap.add_argument("--prefix", default="kl")
     ap.add_argument("--text-col", action="append", default=[], help="prompt=COLUMN (passed to the decoder checks)")
     ap.add_argument("--id-col", default="ResponseId")
@@ -435,21 +467,19 @@ def main():
     ap.add_argument("--before-s", type=float, default=10.0, help="slice window before an utterance (default 10)")
     ap.add_argument("--after-s", type=float, default=10.0, help="slice window after an utterance (default 10)")
     ap.add_argument("--pause-ms", type=int, default=2000)
+    ap.add_argument("--rid", action="append", default=[], help="only process this ResponseId (repeatable)")
     a = ap.parse_args()
     res = run(a.csv, a.transcripts, a.out, a.prefix, dict(tc.split("=", 1) for tc in a.text_col), a.researcher,
-              a.offset_s, a.clock_tol_s, a.before_s, a.after_s, a.pause_ms, a.id_col)
+              a.offset_s, a.clock_tol_s, a.before_s, a.after_s, a.pause_ms, a.id_col, a.rid)
     for rid, p in res["participants"].items():
-        t = p.get("transcript")
-        print("%-20s transcript=%s  clock=%s  order=%s  outside=%s" % (
-            rid, t["file"] if t else ("SPAN FAIL" if p.get("span_fail") else "none"), p["clock"]["status"],
-            ",".join(w["pid"] for w in p["windows"]), len(p["outside"]) if t else "-"))
+        print(participant_line(rid, p))
     iss = res["issues"]
     for k in ("unmatched", "span_fail"):
         for t in iss[k]:
             print("WARN %s: %s" % (k, t["file"]))
     for k, v in iss["duplicates"].items():
         print("WARN duplicate prefix %s: %s" % (k, ", ".join(v)))
-    print("Report: %s" % os.path.join(a.out, "report.md"))
+    print("Report: %s" % os.path.join(a.out, "run_report.md"))
 
 
 if __name__ == "__main__":

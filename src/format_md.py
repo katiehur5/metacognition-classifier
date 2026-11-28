@@ -1,17 +1,21 @@
-"""Turn data/output/aligned/slices.jsonl into readable Markdown.
+"""Turn each <root>/<ResponseId>/aligned/slices.jsonl into readable Markdown.
 
-Writes one file per participant to data/output/formatted/ (does not touch the aligned files).
+Writes <root>/<ResponseId>/formatted/<ResponseId>.md (does not touch the aligned files).
 
-Run:  python3 src/format_md.py [--slices PATH] [--out DIR]
+Run:  python3 src/format_md.py [--root DIR] [--rid R_xxx ...]
 """
 import argparse
+import glob
 import json
 import os
+import sys
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_SLICES = os.path.join(HERE, "..", "data", "output", "aligned", "slices.jsonl")
-DEFAULT_OUT = os.path.join(HERE, "..", "data", "output", "formatted")
+sys.path.insert(0, HERE)
+import decode_kl as kl  # noqa: E402
+
+DEFAULT_ROOT = os.path.join(HERE, "..", "data", "output")
 
 
 def load(path):
@@ -56,20 +60,29 @@ def format_participant(rid, recs):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--slices", default=DEFAULT_SLICES)
-    ap.add_argument("--out", default=DEFAULT_OUT)
+    ap.add_argument("--root", default=DEFAULT_ROOT, help="output root holding one folder per ResponseId")
+    ap.add_argument("--rid", action="append", default=[], help="only format this ResponseId (repeatable)")
     a = ap.parse_args()
+    run(a.root, a.rid)
 
-    by_rid = defaultdict(list)
-    for r in load(a.slices):
-        by_rid[r["response_id"]].append(r)
 
-    os.makedirs(a.out, exist_ok=True)
-    for rid, recs in sorted(by_rid.items()):
-        path = os.path.join(a.out, rid + ".md")
+def run(root, rids=()):
+    """Format every <root>/<rid>/aligned/slices.jsonl. Returns the paths written."""
+    written = []
+    for slices in sorted(glob.glob(os.path.join(root, "*", "aligned", "slices.jsonl"))):
+        rid = os.path.basename(os.path.dirname(os.path.dirname(slices)))
+        if rids and rid not in rids:
+            continue
+        recs = load(slices)
+        if not recs:
+            print("skip %s (no in-prompt speech)" % rid)
+            continue
+        path = os.path.join(kl.rid_dir(root, rid, "formatted"), rid + ".md")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(format_participant(rid, recs))
         print("wrote", os.path.relpath(path))
+        written.append(path)
+    return written
 
 
 if __name__ == "__main__":

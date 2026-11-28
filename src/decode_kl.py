@@ -4,8 +4,8 @@ Decode the think-aloud writing logs produced by qualtrics_logger.js (format v1 a
 
 Input : a Qualtrics CSV export (Data & Analysis -> Export & Import -> Export data -> CSV).
         Do NOT open/re-save the export in Excel first.
-Output: <out>/events.csv                        one row per raw event, with replayed text
-        <out>/timeline_<ResponseId>_<prompt>.md  rendered, LLM-friendly timeline
+Output: <out>/<ResponseId>/decoded/events.csv                        one row per raw event
+        <out>/<ResponseId>/decoded/timeline_<ResponseId>_<prompt>.md  rendered, LLM-friendly timeline
         a validation report on stdout (one line per response x prompt)
 
 Usage:
@@ -272,6 +272,14 @@ def render(header, events, pause_ms):
     return [(r[0], r[2]) for r in rows]
 
 
+# OUTPUT FOLDERS -----------------------------------------------------------------------------
+def rid_dir(root, rid, stage):
+    """<root>/<rid>/<stage>, created if missing. stage is 'decoded', 'aligned' or 'formatted'."""
+    path = os.path.join(root, rid, stage)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 # HANDLE EXPORT ----------------------------------------------------------------------------- 
 def read_qualtrics_csv(path):
     with open(path, newline="", encoding="utf-8-sig") as fh:
@@ -350,6 +358,7 @@ def main():
     ap.add_argument("--text-col", action="append", default=[],
                     help="prompt=COLUMN of the saved essay answer, for the final-text check (repeatable)")
     ap.add_argument("--id-col", default="ResponseId")
+    ap.add_argument("--rid", action="append", default=[], help="only process this ResponseId (repeatable)")
     args = ap.parse_args()
 
     cols, rows = read_qualtrics_csv(args.csv)
@@ -357,16 +366,17 @@ def main():
     if not prompts:
         sys.exit("No %s_<prompt>_n columns found. Are the embedded data fields declared in Survey Flow?" % args.prefix)
     text_cols = dict(tc.split("=", 1) for tc in args.text_col)
-    os.makedirs(args.out, exist_ok=True)
+    if args.rid:
+        rows = [r for r in rows if r.get(args.id_col, "?") in args.rid]
 
-    ev_path = os.path.join(args.out, "events.csv")
     n_ok = n_bad = 0
-    with open(ev_path, "w", newline="", encoding="utf-8", errors="backslashreplace") as fh:
-        w = csv.writer(fh)
-        w.writerow(["response_id", "prompt", "t_ms", "epoch_ms", "event", "input_type", "pos", "n_del",
-                    "deleted", "inserted", "sel_start", "sel_end", "selected", "doc_len_after"])
-        for row in rows:
-            rid = row.get(args.id_col, "?")
+    for row in rows:
+        rid = row.get(args.id_col, "?")
+        out = rid_dir(args.out, rid, "decoded")
+        with open(os.path.join(out, "events.csv"), "w", newline="", encoding="utf-8", errors="backslashreplace") as fh:
+            w = csv.writer(fh)
+            w.writerow(["response_id", "prompt", "t_ms", "epoch_ms", "event", "input_type", "pos", "n_del",
+                        "deleted", "inserted", "sel_start", "sel_end", "selected", "doc_len_after"])
             for prompt, prefixes in sorted(prompts.items()):
                 try:
                     d = decode_prompt(row, prefixes, prompt, text_cols.get(prompt))
@@ -384,7 +394,7 @@ def main():
                                     ev.get("start", ""), ev.get("end", ""), ev.get("selected", ""), ev.get("len_after", "")])
 
                     tl = render(header, events, args.pause_ms)
-                    with open(os.path.join(args.out, "timeline_%s_%s.md" % (rid, prompt)), "w",
+                    with open(os.path.join(out, "timeline_%s_%s.md" % (rid, prompt)), "w",
                               encoding="utf-8", errors="backslashreplace") as th:
                         th.write("# %s · %s\n\n" % (rid, prompt))
                         th.write("Times are from page load (page-load epoch %d ms). Pause/burst threshold %d ms. "
@@ -402,7 +412,7 @@ def main():
                 n_bad += bool(checks)
                 print("%s %s %s  events=%d  log=%d chars  final=%d chars  %s"
                       % (status, rid, prompt, len(events), len(body), len(final), "; ".join(checks)))
-    print("\n%d OK, %d problem(s).  Events: %s" % (n_ok, n_bad, ev_path))
+    print("\n%d OK, %d problem(s).  Output: %s/<ResponseId>/decoded/" % (n_ok, n_bad, args.out))
 
 
 if __name__ == "__main__":
